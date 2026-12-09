@@ -1,0 +1,435 @@
+name: Windows loader login test
+
+# Downloads the private release, installs the legacy DirectX runtime, launches
+# the hooked loader on GitHub-hosted hardware, types the account credentials
+# once, and reports whether the server accepts the forced identity.
+#
+# Credentials live only in repository secrets and are never printed. The
+# resulting HWID/dialog text is sanitized before it reaches the public log.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_REPO: milkyanas9-coder/sandbox
+  RELEASE_TAG: v0.1.0
+  ASSET_NAME: KeyserHWID_portable.zip
+  EXPECTED_TOOL_SHA256: 7AF02E9A78A3E791B48EB7D1FA500951E6C0A254EE3869DB1F3C7148ED170F54
+  EXPECTED_LOADER_SHA256: B0FA476CC00D8AEF3DA086B67D74E13DF83910ECB999A6A7E119AED50B32D5E1
+
+jobs:
+  login:
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Download private release asset
+        shell: powershell
+        env:
+          RELEASE_TOKEN: ${{ secrets.KEYSER_RELEASE_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:RELEASE_TOKEN) { throw "KEYSER_RELEASE_TOKEN secret is missing" }
+          $dir = Join-Path $env:RUNNER_TEMP "keyser"
+          Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          try {
+            Add-MpPreference -ExclusionPath $dir -ErrorAction Stop
+            Add-MpPreference -ExclusionProcess "loader.exe" -ErrorAction SilentlyContinue
+            Add-MpPreference -ExclusionProcess "KeyserHWID.exe" -ErrorAction SilentlyContinue
+          } catch {
+            Write-Warning "Could not add Defender exclusions: $($_.Exception.Message)"
+          }
+          $headers = @{
+            Authorization = "Bearer $env:RELEASE_TOKEN"
+            Accept = "application/vnd.github+json"
+            "User-Agent" = "keyser-login-test"
+          }
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/$env:RELEASE_REPO/releases/tags/$env:RELEASE_TAG" `
+            -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -eq $env:ASSET_NAME } |
+            Select-Object -First 1
+          if (-not $asset) { throw "Release asset $env:ASSET_NAME not found" }
+          $dlHeaders = @{
+            Authorization = "Bearer $env:RELEASE_TOKEN"
+            Accept = "application/octet-stream"
+            "User-Agent" = "keyser-login-test"
+          }
+          $out = Join-Path $dir $env:ASSET_NAME
+          Invoke-WebRequest -Uri $asset.url -Headers $dlHeaders -OutFile $out -UseBasicParsing
+          if ((Get-Item $out).Length -ne $asset.size) { throw "download size mismatch" }
+          Expand-Archive -Path $out -DestinationPath $dir -Force
+
+      - name: Verify release hashes
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = Join-Path $env:RUNNER_TEMP "keyser"
+          $sums = Get-Content (Join-Path $dir "SHA256SUMS.txt")
+          foreach ($line in $sums) {
+            if ($line -match '^\s*([0-9A-Fa-f]{64})\s+(.+?)\s*$') {
+              $expected = $Matches[1].ToUpperInvariant()
+              $name = $Matches[2]
+              $actual = (Get-FileHash (Join-Path $dir $name) -Algorithm SHA256).Hash
+              if ($actual -ne $expected) { throw "SHA-256 mismatch for $name" }
+              Write-Host "OK   $name"
+            }
+          }
+          $tool = (Get-FileHash (Join-Path $dir "KeyserHWID.exe") -Algorithm SHA256).Hash
+          if ($tool -ne $env:EXPECTED_TOOL_SHA256) { throw "unexpected KeyserHWID.exe build" }
+          $loader = (Get-FileHash (Join-Path $dir "loader.exe") -Algorithm SHA256).Hash
+          if ($loader -ne $env:EXPECTED_LOADER_SHA256) { throw "unexpected loader.exe build" }
+
+      - name: Install legacy DirectX runtime
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dx = Join-Path $env:RUNNER_TEMP "directx_Jun2010_redist.exe"
+          $extract = Join-Path $env:RUNNER_TEMP "directx"
+          Invoke-WebRequest `
+            -Uri "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe" `
+            -OutFile $dx -UseBasicParsing
+          $hash = (Get-FileHash $dx -Algorithm SHA256).Hash
+          if ($hash -ne "053F76DCBB28802E23341B6A787E3B0791C0FA5C8D4D011B1044172DBF89C73B") {
+            throw "DirectX redistributable hash mismatch: $hash"
+          }
+          $sig = Get-AuthenticodeSignature $dx
+          if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "Microsoft") {
+            throw "DirectX redistributable signature is not Microsoft"
+          }
+          Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $extract | Out-Null
+          $p = Start-Process -FilePath $dx -ArgumentList @("/Q", "/T:$extract") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "DirectX extract failed: $($p.ExitCode)" }
+          $setup = Join-Path $extract "DXSETUP.exe"
+          if (-not (Test-Path $setup)) { throw "DXSETUP.exe not found after extract" }
+          $p = Start-Process -FilePath $setup -ArgumentList @("/silent") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "DirectX setup failed: $($p.ExitCode)" }
+          $dll = Join-Path $env:WINDIR "System32\d3dx11_43.dll"
+          if (-not (Test-Path $dll)) { throw "d3dx11_43.dll is still missing" }
+          Write-Host "DirectX installed; d3dx11_43.dll $((Get-Item $dll).VersionInfo.FileVersion)"
+
+      - name: Launch loader and log in
+        shell: powershell
+        env:
+          KEYSER_USER: ${{ secrets.KEYSER_USER }}
+          KEYSER_PASS: ${{ secrets.KEYSER_PASS }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:KEYSER_USER -or -not $env:KEYSER_PASS) {
+            throw "KEYSER_USER / KEYSER_PASS secrets are missing"
+          }
+
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type @"
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public class KWin {
+              public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+              [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+              [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr h, EnumProc cb, IntPtr lParam);
+              [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+              [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+              [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+              [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+              [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+              [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+              [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+              [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+              [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+              [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+              [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr h);
+              [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr h);
+              [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+              [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+              [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+              [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+              [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+              [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint attachTo, bool fAttach);
+              [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+              [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+          }
+          "@
+
+          $dir = Join-Path $env:RUNNER_TEMP "keyser"
+          $watcherLog = Join-Path $dir "watcher.log"
+          $watcherErr = Join-Path $dir "watcher.err"
+          Remove-Item $watcherLog, $watcherErr -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $dir -Filter "*.dat" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+          $watcher = Start-Process -FilePath (Join-Path $dir "KeyserHWID.exe") `
+            -ArgumentList @("--loader", (Join-Path $dir "loader.exe"), "--duration", "300") `
+            -RedirectStandardOutput $watcherLog -RedirectStandardError $watcherErr `
+            -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 4
+          $loader = Start-Process -FilePath (Join-Path $dir "loader.exe") `
+            -WorkingDirectory $dir -PassThru
+
+          function Get-LoaderWindow([int]$pidValue) {
+            $script:foundHwnd = [IntPtr]::Zero
+            $cb = [KWin+EnumProc]{
+              param($h, $l)
+              $wpid = [uint32]0
+              [KWin]::GetWindowThreadProcessId($h, [ref]$wpid) | Out-Null
+              if ($wpid -ne $script:findPid) { return $true }
+              if (-not [KWin]::IsWindowVisible($h)) { return $true }
+              $cls = New-Object System.Text.StringBuilder 256
+              [KWin]::GetClassName($h, $cls, 256) | Out-Null
+              if ($cls.ToString() -ne "DirectX 11") { return $true }
+              $r = New-Object KWin+RECT
+              [KWin]::GetWindowRect($h, [ref]$r) | Out-Null
+              if (($r.Right - $r.Left) -ge 500 -and ($r.Bottom - $r.Top) -ge 350) {
+                $script:foundHwnd = $h
+                return $false
+              }
+              return $true
+            }
+            $script:findPid = $pidValue
+            [KWin]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+            return $script:foundHwnd
+          }
+
+          function Get-Dialogs {
+            $script:dialogRows = New-Object System.Collections.Generic.List[string]
+            $cb = [KWin+EnumProc]{
+              param($h, $l)
+              if (-not [KWin]::IsWindowVisible($h)) { return $true }
+              $cls = New-Object System.Text.StringBuilder 256
+              [KWin]::GetClassName($h, $cls, 256) | Out-Null
+              if ($cls.ToString() -ne "#32770") { return $true }
+              $ownerPid = [uint32]0
+              [KWin]::GetWindowThreadProcessId($h, [ref]$ownerPid) | Out-Null
+              $title = New-Object System.Text.StringBuilder 512
+              [KWin]::GetWindowText($h, $title, 512) | Out-Null
+              $script:dlgTexts = New-Object System.Collections.Generic.List[string]
+              $childCb = [KWin+EnumProc]{
+                param($ch, $cl)
+                $cc = New-Object System.Text.StringBuilder 256
+                [KWin]::GetClassName($ch, $cc, 256) | Out-Null
+                if ($cc.ToString() -ne "Static") { return $true }
+                $ct = New-Object System.Text.StringBuilder 2048
+                [KWin]::GetWindowText($ch, $ct, 2048) | Out-Null
+                if ($ct.Length -gt 0) { $script:dlgTexts.Add($ct.ToString()) }
+                return $true
+              }
+              [KWin]::EnumChildWindows($h, $childCb, [IntPtr]::Zero) | Out-Null
+              $script:dialogRows.Add("owner=$ownerPid title=$($title.ToString()) text=$($script:dlgTexts -join ' ')")
+              return $true
+            }
+            [KWin]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+            return $script:dialogRows
+          }
+
+          Write-Host "credentials loaded: yes"
+
+          # Wait for the login form and the external brand patch.
+          $hwnd = [IntPtr]::Zero
+          $patched = $false
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+            $loader.Refresh()
+            if ($loader.HasExited) { break }
+            if ($hwnd -eq [IntPtr]::Zero) {
+              $hwnd = Get-LoaderWindow $loader.Id
+            }
+            if (Test-Path $watcherLog) {
+              $text = Get-Content $watcherLog -Raw -ErrorAction SilentlyContinue
+              if ($text -match '\[BRAND\] patched loader\.exe\+0x7d509a') { $patched = $true }
+            }
+            if ($hwnd -ne [IntPtr]::Zero -and $patched) { break }
+          }
+          Write-Host "loader window   : $($hwnd -ne [IntPtr]::Zero)"
+          Write-Host "brand patch     : $patched"
+          if ($hwnd -eq [IntPtr]::Zero -or -not $patched) {
+            $safe = @()
+            if (Test-Path $watcherErr) { $safe += Get-Content $watcherErr | Select-Object -Last 10 }
+            if (Test-Path $watcherLog) {
+              $safe += Get-Content $watcherLog |
+                Where-Object { $_ -match '\[(ERROR|SKIP|WAIT|ATTACH|LAUNCH|BRAND)\]' -and $_ -notmatch '\[READY\]' } |
+                Select-Object -Last 20
+            }
+            foreach ($line in $safe) {
+              $clean = [regex]::Replace($line, 'S-1-5-\d+-\d+-\d+-\d+-\d+', '<SID>')
+              $clean = [regex]::Replace($clean, '(?i)serial=\d+', 'serial=<serial>')
+              $clean = [regex]::Replace($clean, "CPU brand forced to '[^']*'", "CPU brand forced to '<brand>'")
+              Write-Host "diag: $clean"
+            }
+            throw "loader form or brand patch never appeared"
+          }
+
+          # Close the unrelated Windows paging-file dialog if it is on screen.
+          $script:closeCb = [KWin+EnumProc]{
+            param($h, $l)
+            if (-not [KWin]::IsWindowVisible($h)) { return $true }
+            $cls = New-Object System.Text.StringBuilder 256
+            [KWin]::GetClassName($h, $cls, 256) | Out-Null
+            if ($cls.ToString() -ne "#32770") { return $true }
+            $title = New-Object System.Text.StringBuilder 512
+            [KWin]::GetWindowText($h, $title, 512) | Out-Null
+            if ($title.ToString() -eq "System Properties") {
+              [KWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+            }
+            return $true
+          }
+          [KWin]::EnumWindows($script:closeCb, [IntPtr]::Zero) | Out-Null
+          Start-Sleep -Milliseconds 500
+
+          function Focus-Loader([IntPtr]$h) {
+            [KWin]::ShowWindow($h, 5) | Out-Null
+            [KWin]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x0043) | Out-Null
+            if ([KWin]::GetForegroundWindow() -eq $h) { return $true }
+            $fg = [KWin]::GetForegroundWindow()
+            # GetWindowThreadProcessId needs an out variable.
+            $fgPid = [uint32]0
+            $fgThread = [KWin]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+            $myThread = [KWin]::GetCurrentThreadId()
+            [KWin]::AttachThreadInput($myThread, $fgThread, $true) | Out-Null
+            [KWin]::BringWindowToTop($h) | Out-Null
+            [KWin]::SetForegroundWindow($h) | Out-Null
+            [KWin]::SetActiveWindow($h) | Out-Null
+            [KWin]::SetFocus($h) | Out-Null
+            [KWin]::AttachThreadInput($myThread, $fgThread, $false) | Out-Null
+            Start-Sleep -Milliseconds 400
+            if ([KWin]::GetForegroundWindow() -eq $h) { return $true }
+
+            $r = New-Object KWin+RECT
+            [KWin]::GetWindowRect($h, [ref]$r) | Out-Null
+            $pt = New-Object KWin+POINT
+            $pt.X = [int](($r.Left + $r.Right) / 2)
+            $pt.Y = $r.Top + 12
+            $hit = [KWin]::WindowFromPoint($pt)
+            $root = [KWin]::GetAncestor($hit, 2)
+            if ($root -ne $h) { return $false }
+            [KWin]::SetCursorPos($pt.X, $pt.Y) | Out-Null
+            Start-Sleep -Milliseconds 120
+            [KWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 60
+            [KWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 400
+            return ([KWin]::GetForegroundWindow() -eq $h)
+          }
+
+          function Click-Client([IntPtr]$h, [int]$x, [int]$y) {
+            $pt = New-Object KWin+POINT
+            $pt.X = $x; $pt.Y = $y
+            [KWin]::ClientToScreen($h, [ref]$pt) | Out-Null
+            [KWin]::SetCursorPos($pt.X, $pt.Y) | Out-Null
+            Start-Sleep -Milliseconds 150
+            [KWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 70
+            [KWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 350
+          }
+
+          function Send-Literal([string]$text) {
+            $map = @{
+              '+' = '{+}'; '^' = '{^}'; '%' = '{%}'; '~' = '{~}'
+              '(' = '{(}' ; ')' = '{)}'; '{' = '{{}'; '}' = '{}}'
+              '[' = '{[}' ; ']' = '{]}'
+            }
+            foreach ($ch in $text.ToCharArray()) {
+              $k = [string]$ch
+              if ($map.ContainsKey($k)) { [System.Windows.Forms.SendKeys]::SendWait($map[$k]) }
+              else { [System.Windows.Forms.SendKeys]::SendWait($k) }
+              Start-Sleep -Milliseconds 30
+            }
+          }
+
+          $focused = Focus-Loader $hwnd
+          Write-Host "foreground loader: $focused"
+          if (-not $focused) { throw "loader did not become the foreground window" }
+
+          Click-Client $hwnd 300 226
+          if ([KWin]::GetForegroundWindow() -ne $hwnd) { throw "lost foreground before username" }
+          Send-Literal $env:KEYSER_USER
+          Start-Sleep -Milliseconds 400
+
+          Click-Client $hwnd 300 302
+          if ([KWin]::GetForegroundWindow() -ne $hwnd) { throw "lost foreground before password" }
+          Send-Literal $env:KEYSER_PASS
+          Start-Sleep -Milliseconds 400
+
+          Click-Client $hwnd 330 357
+          Write-Host "credentials submitted"
+
+          $datWritten = $false
+          $rejected = $false
+          $dialogText = ""
+          $hits = 0
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+            if (Get-ChildItem $dir -Filter "*.dat" -ErrorAction SilentlyContinue) {
+              $datWritten = $true
+              break
+            }
+            foreach ($row in Get-Dialogs) {
+              $isLoaderDialog = ($row -match "owner=$($loader.Id)\b") -or ($row -match 'loader\.exe')
+              if ($isLoaderDialog -and $row -match 'HWID|match|invalid|denied|expired|error') {
+                $rejected = $true
+                $dialogText = $row
+                break
+              }
+            }
+            if ($rejected) { break }
+            $loader.Refresh()
+            if ($loader.HasExited) { break }
+          }
+
+          Start-Sleep -Seconds 2
+          if (Test-Path $watcherLog) {
+            $text = Get-Content $watcherLog -Raw -ErrorAction SilentlyContinue
+            if ($text -match '\[BRAND\] stub hit (\d+)') { $hits = [int]$Matches[1] }
+          }
+
+          function Sanitize([string]$s) {
+            $s = [regex]::Replace($s, 'S-1-5-\d+-\d+-\d+-\d+-\d+', '<SID>')
+            $s = [regex]::Replace($s, '\b\d{8,}\b', '<number>')
+            $s = [regex]::Replace($s, "CPU brand forced to '[^']*'", "CPU brand forced to '<brand>'")
+            if ($env:KEYSER_USER) { $s = $s.Replace($env:KEYSER_USER, '<user>') }
+            if ($env:KEYSER_PASS) { $s = $s.Replace($env:KEYSER_PASS, '<password>') }
+            return $s
+          }
+
+          Write-Host "brand stub hits : $hits"
+          Write-Host "dat written     : $datWritten"
+          if ($rejected) { Write-Host ("dialog: " + (Sanitize $dialogText)) }
+
+          if ($datWritten) {
+            Write-Host "RESULT: LOGIN SUCCESS (server accepted the forced identity)"
+            exit 0
+          }
+          if ($rejected) {
+            $summary = "RESULT: LOGIN REJECTED - " + (Sanitize $dialogText)
+            Write-Host $summary
+            Write-Host "::error::$summary"
+            exit 1
+          }
+          $summary = "RESULT: NO RESULT - no .dat and no matching dialog within 120s"
+          Write-Host $summary
+          Write-Host "::error::$summary"
+          exit 1
+
+      - name: Cleanup
+        if: always()
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "keyser"
+          Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.ExecutablePath -and
+              $_.ExecutablePath.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)
+            } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          try { Remove-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue } catch { }
+          try { Remove-MpPreference -ExclusionProcess "loader.exe" -ErrorAction SilentlyContinue } catch { }
+          try { Remove-MpPreference -ExclusionProcess "KeyserHWID.exe" -ErrorAction SilentlyContinue } catch { }
+          Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
