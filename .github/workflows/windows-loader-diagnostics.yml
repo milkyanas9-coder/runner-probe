@@ -166,13 +166,46 @@ jobs:
             $cls = New-Object System.Text.StringBuilder 256
             [KeyserEnum]::GetClassName($h, $cls, 256) | Out-Null
             if ($cls.ToString() -ne '#32770') { return $true }
+            $ownerPid = [uint32]0
+            [KeyserEnum]::GetWindowThreadProcessId($h, [ref]$ownerPid) | Out-Null
+            $ownerName = "?"
+            try { $ownerName = (Get-Process -Id $ownerPid -ErrorAction Stop).ProcessName } catch { }
             $title = New-Object System.Text.StringBuilder 512
             [KeyserEnum]::GetWindowText($h, $title, 512) | Out-Null
-            $script:dialogRows.Add("dialog title=$($title.ToString())")
+            $script:dialogRows.Add("dialog owner=$ownerName($ownerPid) title=$($title.ToString())")
+            $script:dialogRows.Add("  full text: $($title.ToString())")
+            $childCb = [KeyserEnum+EnumProc]{
+              param($ch, $cl)
+              $cc = New-Object System.Text.StringBuilder 256
+              [KeyserEnum]::GetClassName($ch, $cc, 256) | Out-Null
+              $ct = New-Object System.Text.StringBuilder 2048
+              [KeyserEnum]::GetWindowText($ch, $ct, 2048) | Out-Null
+              $script:dialogRows.Add("  child class=$($cc.ToString()) text=$($ct.ToString())")
+              return $true
+            }
+            [KeyserEnum]::EnumChildWindows($h, $childCb, [IntPtr]::Zero) | Out-Null
             return $true
           }
           [KeyserEnum]::EnumWindows($dialogCb, [IntPtr]::Zero) | Out-Null
           if ($script:dialogRows.Count -eq 0) { Write-Host "no dialogs" } else { $script:dialogRows | ForEach-Object { Write-Host $_ } }
+
+          Write-Host "--- loader process facts ---"
+          try {
+            $p = Get-Process -Id $loader.Id -ErrorAction Stop
+            $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$($loader.Id)"
+            Write-Host "loader pid=$($loader.Id) parent=$($cim.ParentProcessId) path=$($cim.ExecutablePath)"
+            Write-Host "loader session=$($p.SessionId) elevated=$(([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator))"
+          } catch {
+            Write-Host "loader process facts failed: $($_.Exception.Message)"
+          }
+
+          Write-Host "--- recent application errors ---"
+          try {
+            Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = (Get-Date).AddMinutes(-10) } -ErrorAction SilentlyContinue |
+              Where-Object { $_.Message -match 'loader' } |
+              Select-Object -First 5 |
+              ForEach-Object { Write-Host ("event {0}: {1}" -f $_.Id, ($_.Message -replace "\r?\n", " ")) }
+          } catch { }
 
           Write-Host "--- loader modules (best effort) ---"
           try {
