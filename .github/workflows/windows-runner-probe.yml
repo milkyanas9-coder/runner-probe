@@ -1,0 +1,36 @@
+name: Windows runner probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Show runner identity
+        shell: powershell
+        run: |
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)
+          $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $cs = Get-CimInstance Win32_ComputerSystem
+          Write-Host "Runner name    : $env:RUNNER_NAME"
+          Write-Host "Runner OS/arch : $env:RUNNER_OS / $env:RUNNER_ARCH"
+          Write-Host "Computer       : $env:COMPUTERNAME"
+          Write-Host "User SID       : $sid"
+          Write-Host "CPU brand      : $cpu"
+          Write-Host "C: serial hex  : $($disk.VolumeSerialNumber)"
+          Write-Host "C: serial dec  : $([Convert]::ToUInt32($disk.VolumeSerialNumber, 16))"
+          Write-Host "OS             : $([System.Environment]::OSVersion.VersionString)"
+          Write-Host "PowerShell     : $($PSVersionTable.PSVersion)"
+          Write-Host "Manufacturer   : $($cs.Manufacturer)"
+          Write-Host "Model          : $($cs.Model)"
+
+      - name: Confirm probe completed
+        shell: powershell
+        run: Write-Host "Public Windows runner probe completed."
