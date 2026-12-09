@@ -21,7 +21,7 @@ sanitized before they reach the run log.
 ## Validation record
 
 - Login with the portable runtime hook: **success** — `.dat` written, brand
-  stub hit once, menu reached.
+  stub hit once, login accepted by the server.
 - Same runner without the hook: **rejected** — `HWID don't match!`.
 - The only difference between the two runs was the runtime hook.
 
