@@ -1,0 +1,180 @@
+name: Windows loader hardware launch test
+
+# Downloads the private KeyserHWID release with a stored token, verifies it,
+# and launches the hooked loader on GitHub-hosted hardware. The forced account
+# identity is never printed; only sanitized pass/fail markers are echoed.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_REPO: milkyanas9-coder/sandbox
+  RELEASE_TAG: v0.1.0
+  ASSET_NAME: KeyserHWID_portable.zip
+  EXPECTED_TOOL_SHA256: 7AF02E9A78A3E791B48EB7D1FA500951E6C0A254EE3869DB1F3C7148ED170F54
+  EXPECTED_LOADER_SHA256: B0FA476CC00D8AEF3DA086B67D74E13DF83910ECB999A6A7E119AED50B32D5E1
+
+jobs:
+  launch:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Download private release asset
+        shell: powershell
+        env:
+          RELEASE_TOKEN: ${{ secrets.KEYSER_RELEASE_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:RELEASE_TOKEN) { throw "KEYSER_RELEASE_TOKEN secret is missing" }
+          $dir = Join-Path $env:RUNNER_TEMP "keyser"
+          Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          try {
+            Add-MpPreference -ExclusionPath $dir -ErrorAction Stop
+            Add-MpPreference -ExclusionProcess "loader.exe" -ErrorAction SilentlyContinue
+            Add-MpPreference -ExclusionProcess "KeyserHWID.exe" -ErrorAction SilentlyContinue
+          } catch {
+            Write-Warning "Could not add Defender exclusions: $($_.Exception.Message)"
+          }
+          $headers = @{
+            Authorization = "Bearer $env:RELEASE_TOKEN"
+            Accept = "application/vnd.github+json"
+            "User-Agent" = "keyser-launch-test"
+          }
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/$env:RELEASE_REPO/releases/tags/$env:RELEASE_TAG" `
+            -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -eq $env:ASSET_NAME } |
+            Select-Object -First 1
+          if (-not $asset) { throw "Release asset $env:ASSET_NAME not found" }
+          $dlHeaders = @{
+            Authorization = "Bearer $env:RELEASE_TOKEN"
+            Accept = "application/octet-stream"
+            "User-Agent" = "keyser-launch-test"
+          }
+          $out = Join-Path $dir $env:ASSET_NAME
+          Invoke-WebRequest -Uri $asset.url -Headers $dlHeaders -OutFile $out -UseBasicParsing
+          if ((Get-Item $out).Length -ne $asset.size) { throw "download size mismatch" }
+          Expand-Archive -Path $out -DestinationPath $dir -Force
+
+      - name: Verify release hashes
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = Join-Path $env:RUNNER_TEMP "keyser"
+          $sums = Get-Content (Join-Path $dir "SHA256SUMS.txt")
+          foreach ($line in $sums) {
+            if ($line -match '^\s*([0-9A-Fa-f]{64})\s+(.+?)\s*$') {
+              $expected = $Matches[1].ToUpperInvariant()
+              $name = $Matches[2]
+              $actual = (Get-FileHash (Join-Path $dir $name) -Algorithm SHA256).Hash
+              if ($actual -ne $expected) { throw "SHA-256 mismatch for $name" }
+              Write-Host "OK   $name"
+            }
+          }
+          $tool = (Get-FileHash (Join-Path $dir "KeyserHWID.exe") -Algorithm SHA256).Hash
+          if ($tool -ne $env:EXPECTED_TOOL_SHA256) { throw "unexpected KeyserHWID.exe build" }
+          $loader = (Get-FileHash (Join-Path $dir "loader.exe") -Algorithm SHA256).Hash
+          if ($loader -ne $env:EXPECTED_LOADER_SHA256) { throw "unexpected loader.exe build" }
+
+      - name: Show runner hardware
+        shell: powershell
+        run: |
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)
+          $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          Write-Host "Computer      : $env:COMPUTERNAME"
+          Write-Host "User SID      : $sid"
+          Write-Host "CPU brand     : $cpu"
+          Write-Host "C: serial dec : $([Convert]::ToUInt32($disk.VolumeSerialNumber, 16))"
+          Write-Host "OS            : $([System.Environment]::OSVersion.VersionString)"
+          Write-Host "Session ID    : $((Get-Process -Id $PID).SessionId)"
+          Write-Host "Interactive   : $([Environment]::UserInteractive)"
+
+      - name: Launch hooked loader
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = Join-Path $env:RUNNER_TEMP "keyser"
+          $watcherLog = Join-Path $dir "watcher.log"
+          $watcherErr = Join-Path $dir "watcher.err"
+          Remove-Item $watcherLog, $watcherErr -Force -ErrorAction SilentlyContinue
+
+          $watcher = Start-Process -FilePath (Join-Path $dir "KeyserHWID.exe") `
+            -ArgumentList @("--loader", (Join-Path $dir "loader.exe"), "--duration", "240") `
+            -RedirectStandardOutput $watcherLog -RedirectStandardError $watcherErr `
+            -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 4
+
+          $loader = Start-Process -FilePath (Join-Path $dir "loader.exe") `
+            -WorkingDirectory $dir -PassThru
+
+          $windowSeen = $false
+          $patched = $false
+          $hits = 0
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+            $loader.Refresh()
+            if ($loader.HasExited) { break }
+            if (-not $windowSeen -and $loader.MainWindowHandle -ne [IntPtr]::Zero) {
+              $windowSeen = $true
+            }
+            if (Test-Path $watcherLog) {
+              $text = Get-Content $watcherLog -Raw -ErrorAction SilentlyContinue
+              if ($text -match '\[BRAND\] patched loader\.exe\+0x7d509a') { $patched = $true }
+              if ($text -match '\[BRAND\] stub hit (\d+)') { $hits = [int]$Matches[1] }
+            }
+            if ($patched -and $hits -gt 0) { break }
+          }
+          $loaderAlive = -not $loader.HasExited
+
+          Write-Host "loader window   : $windowSeen"
+          Write-Host "brand patch     : $patched"
+          Write-Host "brand stub hits : $hits"
+          Write-Host "loader alive    : $loaderAlive"
+          Write-Host "watcher alive   : $(-not $watcher.HasExited)"
+
+          if (-not $patched) {
+            $safe = @()
+            if (Test-Path $watcherErr) {
+              $safe += Get-Content $watcherErr | Select-Object -Last 15
+            }
+            if (Test-Path $watcherLog) {
+              $safe += Get-Content $watcherLog |
+                Where-Object { $_ -match '\[(ERROR|SKIP|WAIT|ATTACH|LAUNCH|BRAND)\]' -and $_ -notmatch '\[READY\]' } |
+                Select-Object -Last 25
+            }
+            foreach ($line in $safe) {
+              $clean = $line
+              $clean = [regex]::Replace($clean, 'S-1-5-\d+-\d+-\d+-\d+-\d+', '<SID>')
+              $clean = [regex]::Replace($clean, '(?i)serial=\d+', 'serial=<serial>')
+              $clean = [regex]::Replace($clean, '(?i)forcedSerial=0x[0-9a-f]+', 'forcedSerial=<serial>')
+              $clean = [regex]::Replace($clean, "CPU brand forced to '[^']*'", "CPU brand forced to '<brand>'")
+              Write-Host "diag: $clean"
+            }
+            throw "brand patch was not applied; see sanitized diagnostics above"
+          }
+
+          Set-Content -Path (Join-Path $dir "launch-result.txt") `
+            -Value "PASS window=$windowSeen patch=$patched hits=$hits loader_alive=$loaderAlive"
+
+      - name: Cleanup
+        if: always()
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "keyser"
+          Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.ExecutablePath -and
+              $_.ExecutablePath.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)
+            } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          try { Remove-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue } catch { }
+          try { Remove-MpPreference -ExclusionProcess "loader.exe" -ErrorAction SilentlyContinue } catch { }
+          try { Remove-MpPreference -ExclusionProcess "KeyserHWID.exe" -ErrorAction SilentlyContinue } catch { }
+          Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
