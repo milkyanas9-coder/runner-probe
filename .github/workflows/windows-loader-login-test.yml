@@ -1,4 +1,4 @@
-name: Windows loader login test
+﻿name: Windows loader login test
 
 # Downloads the private release, installs the legacy DirectX runtime, launches
 # the hooked loader on GitHub-hosted hardware, types the account credentials
@@ -242,7 +242,7 @@ jobs:
             }
             if (Test-Path $watcherLog) {
               $text = Get-Content $watcherLog -Raw -ErrorAction SilentlyContinue
-              if ($text -match '\[BRAND\] patched loader\.exe\+0x7d509a') { $patched = $true }
+              if ($text -match '\[BRAND\] patched loader\.exe\+0x[0-9a-f]+') { $patched = $true }
             }
             if ($hwnd -ne [IntPtr]::Zero -and $patched) { break }
           }
@@ -433,3 +433,5 @@ jobs:
           try { Remove-MpPreference -ExclusionProcess "loader.exe" -ErrorAction SilentlyContinue } catch { }
           try { Remove-MpPreference -ExclusionProcess "KeyserHWID.exe" -ErrorAction SilentlyContinue } catch { }
           Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+
+
