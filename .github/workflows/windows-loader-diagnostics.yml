@@ -24,6 +24,7 @@ jobs:
         shell: powershell
         env:
           RELEASE_TOKEN: ${{ secrets.KEYSER_RELEASE_TOKEN }}
+          EXPECTED_LOADER_SHA256: B0FA476CC00D8AEF3DA086B67D74E13DF83910ECB999A6A7E119AED50B32D5E1
         run: |
           $ErrorActionPreference = "Stop"
           if (-not $env:RELEASE_TOKEN) { throw "KEYSER_RELEASE_TOKEN secret is missing" }
@@ -57,8 +58,6 @@ jobs:
           Expand-Archive -Path $out -DestinationPath $dir -Force
           $loader = (Get-FileHash (Join-Path $dir "loader.exe") -Algorithm SHA256).Hash
           Write-Host "loader hash OK: $($loader -eq $env:EXPECTED_LOADER_SHA256)"
-        env:
-          EXPECTED_LOADER_SHA256: B0FA476CC00D8AEF3DA086B67D74E13DF83910ECB999A6A7E119AED50B32D5E1
 
       - name: Report environment
         shell: powershell
